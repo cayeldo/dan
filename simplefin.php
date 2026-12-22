@@ -166,16 +166,89 @@ function simplefin_import(PDO $db, int $user, array $link, array $account): arra
     } catch (Throwable $e) { if ($db->inTransaction()) { $db->rollBack(); } throw $e; }
 }
 
-function simplefin_fetch(PDO $db, int $user, ?callable $http = null, bool $automatic = false): array
+function simplefin_local_time(int $time): string
 {
+    return (new DateTimeImmutable('@' . $time))->setTimezone(new DateTimeZone('America/New_York'))->format('M j, Y g:i:s A T');
+}
+
+function simplefin_auth_required(array $record): bool
+{
+    return (bool) preg_match('/\bauth(?:entication)? required\b/i', implode(' ', $record['snapshot']['errors'] ?? []));
+}
+
+function simplefin_next_refresh(array $record): int
+{
+    $next = $record['checked_at'] + 3600;
+    if (simplefin_auth_required($record)) {
+        // Allow one early retry per day after the user verifies their bank login.
+        $next = min($next, max($record['checked_at'] + 300, ($record['early_retry_at'] ?? 0) + 86400));
+    }
+    $recent = $record['request_times'] ?? [];
+    if (count($recent) >= 24) { $next = max($next, $recent[0] + 86400); }
+    return $next;
+}
+
+function simplefin_set_alert_email(int $user, string $email): void
+{
+    $email = trim($email);
+    if ($email !== '' && (strlen($email) > 254 || !filter_var($email, FILTER_VALIDATE_EMAIL) || preg_match('/[\r\n]/', $email))) {
+        throw new InvalidArgumentException('Enter one valid email address.');
+    }
+    simplefin_locked($user, function () use ($user, $email) {
+        $record = simplefin_read($user);
+        if (!$record || $record['demo']) { throw new InvalidArgumentException('Connect a real card first.'); }
+        $record['alert_email'] = $email;
+        simplefin_write($user, $record);
+    });
+}
+
+// Called under the connection lock. Never include provider messages, card details or credentials in email.
+function simplefin_record_failure(int $user, array &$record, bool $enabled, callable $send): void
+{
+    $record['failed'] = true;
+    $record['failure_count'] = $enabled && !$record['demo'] ? ($record['failure_count'] ?? 0) + 1 : 0;
+    simplefin_write($user, $record);
+    if ($record['failure_count'] < 2 || empty($record['alert_email']) || !empty($record['alert_sent'])) { return; }
+
+    $body = "KLE Coin could not sync your card on two or more consecutive attempts. Your saved transactions are still available.\n\n"
+        . "Open https://klecoin.com/?page=connect to check the last attempt. If SimpleFIN asks for verification, open SimpleFIN Bridge and choose Adjust for the affected connection. Then return to KLE Coin and refresh.\n\n"
+        . "You can change or turn off these alerts on the Connect card page.";
+    try {
+        $record['alert_sent'] = (bool) $send($record['alert_email'], 'KLE Coin card sync needs attention', $body, 'From: KLE Coin <noreply@klecoin.com>');
+    } catch (Throwable $e) {
+        $record['alert_sent'] = false;
+    }
+    if (!$record['alert_sent']) { error_log('SimpleFIN sync alert could not be queued. Will retry on the next failed sync.'); }
+    simplefin_write($user, $record);
+}
+
+function simplefin_fetch(PDO $db, int $user, ?callable $http = null, bool $automatic = false, ?callable $send = null): array
+{
+    $send ??= static fn(...$args) => @mail(...$args);
     $http ??= 'simplefin_http';
-    return simplefin_locked($user, function () use ($db, $user, $http, $automatic) {
+    return simplefin_locked($user, function () use ($db, $user, $http, $automatic, $send) {
         $record = simplefin_read($user);
         if (!$record) { throw new InvalidArgumentException('Connect SimpleFIN first.'); }
         $link = simplefin_link($db, $user);
         if ($automatic && (!$link || !$link['enabled'] || $record['next_sync'] > time())) { return $record; }
-        if (time() - $record['checked_at'] < 3600) { throw new InvalidArgumentException('A refresh was requested recently. Try again after ' . gmdate('H:i', $record['checked_at'] + 3600) . ' UTC.'); }
-        $record['checked_at'] = time(); $record['next_sync'] = time() + 21600 + random_int(60, 1800); simplefin_write($user, $record);
+        $now = time();
+        $next = simplefin_next_refresh($record);
+        if ($now < $next) {
+            throw new InvalidArgumentException('No new request was sent. Refresh again at ' . simplefin_local_time($next) . '.');
+        }
+        if ($now < $record['checked_at'] + 3600) { $record['early_retry_at'] = $now; }
+        $requests = $record['request_times'] ?? [$record['checked_at']];
+        $requests[] = $now;
+        $record['request_times'] = array_values(array_filter($requests, static fn($t) => $t > $now - 86400));
+        $record['checked_at'] = $now;
+        $record['next_sync'] = $now + 21600 + random_int(60, 1800);
+        simplefin_write($user, $record);
+        $enabled = !empty($link['enabled']);
+        // Older connection files only retained the last provider error.
+        if ($enabled && !isset($record['failure_count']) && !empty($record['snapshot']['errors'])) {
+            $record['failure_count'] = 1;
+        }
+        $record['snapshot'] = null;
         $end = time(); $start = $end - 44 * 86400;
         // Always overlap recent data; after long gaps the provider's recommended 45-day window still applies.
         if ($record['last_success'] && $link && empty($record['full_refresh'])) { $start = max($start, strtotime($record['last_success']) - 5 * 86400); }
@@ -186,18 +259,28 @@ function simplefin_fetch(PDO $db, int $user, ?callable $http = null, bool $autom
             if (!is_array($data['accounts'] ?? null)) { throw new RuntimeException('SimpleFIN returned an invalid response.'); }
             $errors = simplefin_errors($data, $record['access_url']);
             $record['snapshot'] = ['accounts' => $data['accounts'], 'errors' => $errors, 'retrieved_at' => gmdate('c')];
-            if ($errors) { $record['message'] = 'SimpleFIN reported an issue. Imports are paused for this refresh; see the messages below.'; simplefin_write($user, $record); return $record; }
-            if ($link && $link['enabled']) {
+            if ($errors) {
+                $record['message'] = 'SimpleFIN reported an issue during the last refresh.';
+            } elseif ($enabled) {
                 $selected = array_values(array_filter($data['accounts'], fn($a) => simplefin_remote_key($a) === $link['remote_key']));
                 if (count($selected) !== 1) { throw new InvalidArgumentException('The selected card was not returned. Check its connection in SimpleFIN.'); }
                 $counts = simplefin_import($db, $user, $link, $selected[0]);
                 $record['message'] = $counts['added'] . ' transactions added; ' . $counts['updated'] . ' updated; ' . $counts['skipped'] . ' already saved.';
             } else { $record['message'] = 'Accounts retrieved. Select your credit card to enable automatic imports.'; }
-            $record['last_success'] = gmdate('c'); $record['full_refresh'] = false; simplefin_write($user, $record); return $record;
         } catch (Throwable $error) {
-            $record['message'] = $error instanceof InvalidArgumentException ? $error->getMessage() : 'Refresh failed. Previously imported transactions are preserved; try again later.';
-            simplefin_write($user, $record); throw $error;
+            $record['message'] = $error instanceof InvalidArgumentException ? $error->getMessage() : 'Refresh failed. Previously imported transactions are preserved. Try again later.';
+            simplefin_record_failure($user, $record, $enabled, $send);
+            throw $error;
         }
+        if ($errors) {
+            simplefin_record_failure($user, $record, $enabled, $send);
+        } else {
+            $record['last_success'] = gmdate('c');
+            $record['full_refresh'] = false;
+            unset($record['failed'], $record['failure_count'], $record['alert_sent']);
+            simplefin_write($user, $record);
+        }
+        return $record;
     });
 }
 

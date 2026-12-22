@@ -14,6 +14,12 @@ try {
                 $_SESSION['notice'] = 'SimpleFIN connected. Select your credit card below.';
                 break;
             case 'sfin_refresh': simplefin_fetch($sfinDb, $userId); break;
+            case 'sfin_alerts':
+                if (!simplefin_link($sfinDb, $userId)) { throw new InvalidArgumentException('Select your card first.'); }
+                $email = trim(input('alert_email'));
+                simplefin_set_alert_email($userId, $email);
+                $_SESSION['notice'] = $email === '' ? 'Sync emails turned off.' : 'Sync email alerts saved.';
+                break;
             case 'sfin_enable':
                 simplefin_enable($sfinDb, $userId, input('remote_key'), (int) input('account_id'), input('account_label'), input('start_date'));
                 $_SESSION['notice'] = 'Automatic imports enabled. Your posted transactions now appear in the analyzer.';

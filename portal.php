@@ -203,6 +203,7 @@ if ($page === 'home') {
     <link rel="stylesheet" href="/styles.css?v=<?= substr(hash_file('sha256', __DIR__ . '/styles.css'), 0, 16) ?>">
     <link rel="stylesheet" href="/portal.css?v=<?= substr(hash_file('sha256', __DIR__ . '/portal.css'), 0, 16) ?>">
     <?php if ($page === 'budget'): ?><script src="/budget.js?v=<?= substr(hash_file('sha256', __DIR__ . '/budget.js'), 0, 16) ?>" defer></script><?php endif; ?>
+    <?php if ($page === 'connect'): ?><script src="/connect.js?v=<?= substr(hash_file('sha256', __DIR__ . '/connect.js'), 0, 16) ?>" defer></script><?php endif; ?>
     <?php if ($page === 'statements'): ?><link rel="stylesheet" href="/statement.css?v=<?= substr(hash_file('sha256', __DIR__ . '/statement.css'), 0, 16) ?>"><?php endif; ?>
     <script src="/charts.js?v=<?= substr(hash_file('sha256', __DIR__ . '/charts.js'), 0, 16) ?>" defer></script>
 </head>

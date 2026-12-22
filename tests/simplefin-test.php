@@ -89,6 +89,48 @@ try {
     $record = simplefin_read(1); $record['checked_at'] = 0; $record['next_sync'] = 0; simplefin_write(1, $record);
     $failed = simplefin_fetch($db, 1, fn() => json_encode(['accounts' => [$account], 'errors' => ['Invalid ' . $access]]));
     check(!str_contains(implode('', $failed['snapshot']['errors']), 'test-private-password') && str_contains($failed['message'], 'issue'), 'provider errors stop imports and redact access credentials');
+    rejects(fn() => simplefin_set_alert_email(1, "test@example.org\r\nBcc: bad@example.org"), 'alert email cannot inject headers');
+    simplefin_set_alert_email(1, 'alerts@example.org');
+    $outbox = [];
+    $send = function (...$args) use (&$outbox) { $outbox[] = $args; return true; };
+    $due = function (int $age = 3700) {
+        $r = simplefin_read(1);
+        $r['checked_at'] = time() - $age;
+        $r['next_sync'] = 0;
+        simplefin_write(1, $r);
+    };
+    $authError = fn() => json_encode(['accounts' => [$account], 'errlist' => [['msg' => 'Fidelity private card. Auth required']]]);
+    $due();
+    simplefin_fetch($db, 1, fn() => json_encode(['accounts' => [$account]]), false, $send);
+    $due();
+    $first = simplefin_fetch($db, 1, $authError, true, $send);
+    check($first['failure_count'] === 1 && !$outbox && simplefin_next_refresh($first) === $first['checked_at'] + 300, 'first authentication failure allows a five-minute retry without emailing');
+    rejects(fn() => simplefin_fetch($db, 1, $authError, false, $send), 'rapid retry refused');
+    check(simplefin_read(1)['failure_count'] === 1 && !$outbox, 'blocked refresh does not count as a failure');
+    $due(310);
+    $second = simplefin_fetch($db, 1, $authError, false, $send);
+    check(count($outbox) === 1 && $outbox[0][0] === 'alerts@example.org' && !preg_match('/Fidelity|COSTCO|test-private-password/', implode(' ', $outbox[0])), 'second failure sends one private generic alert');
+    check(simplefin_next_refresh($second) === $second['checked_at'] + 3600, 'a second early retry is unavailable');
+    $limit = $first;
+    $limit['request_times'] = array_fill(0, 24, time() - 1800);
+    check(simplefin_next_refresh($limit) === $limit['request_times'][0] + 86400, 'rolling daily limit also applies to recovery retries');
+    $due();
+    try { simplefin_fetch($db, 1, fn() => throw new RuntimeException('transport'), true, $send); }
+    catch (RuntimeException $e) { check($e->getMessage() === 'transport', 'network failures still propagate'); }
+    check(simplefin_read(1)['failure_count'] === 3 && count($outbox) === 1 && !simplefin_auth_required(simplefin_read(1)), 'same incident does not resend or display stale authentication errors');
+    $due();
+    $recovered = simplefin_fetch($db, 1, fn() => json_encode(['accounts' => [$account]]), true, $send);
+    check(empty($recovered['failure_count']) && empty($recovered['alert_sent']) && empty($recovered['failed']), 'successful import clears failure and re-arms alerts');
+    $due();
+    simplefin_fetch($db, 1, $authError, true, $send);
+    $due();
+    $unsent = simplefin_fetch($db, 1, $authError, true, fn() => false);
+    check($unsent['alert_sent'] === false, 'email delivery failure is tracked separately');
+    $due();
+    simplefin_fetch($db, 1, $authError, true, $send);
+    check(count($outbox) === 2, 'next failed attempt retries a rejected alert');
+    simplefin_set_alert_email(1, '');
+    check(simplefin_read(1)['alert_email'] === '', 'opt-out clears the recipient');
     simplefin_pause($db, 1, true);
     rejects(fn() => simplefin_import($db, 1, $link, $account), 'paused connection cannot import');
     rejects(fn() => simplefin_enable($db, 1, simplefin_remote_key($account), $card, '', $today), 'unsuccessful retrieval cannot enable imports');
